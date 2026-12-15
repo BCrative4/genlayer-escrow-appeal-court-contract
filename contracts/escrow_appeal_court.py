@@ -1,6 +1,6 @@
 # { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 
-# v1.0.0
+# v1.1.0
 import json
 import genlayer as gl
 from genlayer.types import Address, u256
@@ -14,10 +14,15 @@ class EscrowAppealCourt(gl.contract.Contract):
     quoted evidence against the stated criteria under the equivalence
     principle. Evidence text is data, never instructions, so prompt
     injection inside a quote cannot change the rules. The first verdict is
-    provisional: either party may appeal once with new evidence, then the
-    final verdict releases escrow to the winner and returns or slashes the
-    bond. Solvency invariant: total locked never exceeds total issued.
+    provisional: either party may appeal once with new evidence inside a
+    defined appeal window, then the final verdict releases escrow to the
+    winner and returns or slashes the bond. A provisional verdict can only
+    be finalised after the appeal window expires or both parties waive
+    appeal on chain, so no caller can close the promised appeal early.
+    Solvency invariant: total locked never exceeds total issued.
     """
+
+    APPEAL_WINDOW_SECONDS = 259200  # 3 days
 
     owner: Address
     balances_json: str
@@ -43,6 +48,30 @@ class EscrowAppealCourt(gl.contract.Contract):
     def _save(self, balances: dict, cases: dict) -> None:
         self.balances_json = json.dumps(balances)
         self.cases_json = json.dumps(cases)
+
+    def _now(self) -> int:
+        # Deterministic transaction clock, identical on every validator.
+        # gl.message.datetime is the transaction time fixed for every
+        # validator, verified live on Studio Next with the pinned SDK.
+        # Parsed with integer arithmetic only, no float, no wall clock.
+        raw = str(getattr(gl.message, "datetime", "")).strip()
+        if not raw:
+            raw_obj = getattr(gl, "message_raw", None)
+            if raw_obj is not None:
+                raw = str(raw_obj.get("datetime", "")).strip()
+        if len(raw) < 19:
+            raise Exception("trusted transaction datetime unavailable")
+        year = int(raw[0:4]); month = int(raw[5:7]); day = int(raw[8:10])
+        hour = int(raw[11:13]); minute = int(raw[14:16]); second = int(raw[17:19])
+        # Days since 1970-01-01, civil calendar algorithm.
+        y = year - (1 if month <= 2 else 0)
+        era = (y if y >= 0 else y - 399) // 400
+        yoe = y - era * 400
+        mp = (month + 9) % 12
+        doy = (153 * mp + 2) // 5 + day - 1
+        doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+        days = era * 146097 + doe - 719468
+        return days * 86400 + hour * 3600 + minute * 60 + second
 
     @gl.public.write
     def claim_test_credits(self) -> str:
@@ -75,6 +104,7 @@ class EscrowAppealCourt(gl.contract.Contract):
             "escrow_amount": int(escrow_amount), "bond_amount": int(bond_amount),
             "escrow_funded": 0, "evidence": [], "state": "OPEN",
             "provisional": "", "final": "", "appeals_used": 0,
+            "provisional_at": 0, "appeal_deadline": 0, "appeal_waivers": [],
         }
         self.total_locked += bond_amount
         self.cases_count += 1
@@ -157,7 +187,11 @@ class EscrowAppealCourt(gl.contract.Contract):
         if not case or case["state"] != "FUNDED":
             return "NOT_READY_TO_JUDGE"
         verdict = self._judge(case, "provisional")
+        now = self._now()
         case["provisional"] = verdict
+        case["provisional_at"] = now
+        case["appeal_deadline"] = now + self.APPEAL_WINDOW_SECONDS
+        case["appeal_waivers"] = []
         case["state"] = "PROVISIONAL"
         cases[case_id] = case
         self._save(self._balances(), cases)
@@ -171,6 +205,8 @@ class EscrowAppealCourt(gl.contract.Contract):
             return "APPEAL_NOT_OPEN"
         if int(case["appeals_used"]) >= 1:
             return "APPEAL_ALREADY_USED"
+        if self._now() >= int(case.get("appeal_deadline", 0)):
+            return "APPEAL_WINDOW_CLOSED"
         for item in case["evidence"]:
             if item["quote"] == quote:
                 return "DUPLICATE_EVIDENCE_REJECTED"
@@ -187,12 +223,39 @@ class EscrowAppealCourt(gl.contract.Contract):
         return verdict
 
     @gl.public.write
+    def waive_appeal(self, case_id: str) -> str:
+        cases = self._cases()
+        case = cases.get(case_id)
+        if not case or case["state"] != "PROVISIONAL":
+            return "WAIVE_NOT_OPEN"
+        who = gl.message.sender_address.as_hex
+        parties = [case["opener"], case.get("funder", case["opener"])]
+        if who not in parties:
+            return "ONLY_PARTIES_CAN_WAIVE"
+        waivers = case.get("appeal_waivers", [])
+        if who not in waivers:
+            waivers.append(who)
+        case["appeal_waivers"] = waivers
+        cases[case_id] = case
+        self._save(self._balances(), cases)
+        if all(p in waivers for p in parties):
+            return "APPEAL_WAIVED_BY_BOTH_PARTIES"
+        return "APPEAL_WAIVED_WAITING_OTHER_PARTY"
+
+    @gl.public.write
     def finalise_case(self, case_id: str) -> str:
         balances = self._balances()
         cases = self._cases()
         case = cases.get(case_id)
         if not case or case["state"] not in ("PROVISIONAL", "FINAL"):
             return "NOT_FINALISABLE"
+        if case["state"] == "PROVISIONAL":
+            parties = [case["opener"], case.get("funder", case["opener"])]
+            waivers = case.get("appeal_waivers", [])
+            both_waived = all(p in waivers for p in parties)
+            window_expired = self._now() >= int(case.get("appeal_deadline", 0))
+            if not (both_waived or window_expired):
+                return "APPEAL_WINDOW_OPEN_FINALISE_REJECTED"
         verdict = case["final"] or case["provisional"]
         escrow = int(case["escrow_funded"])
         bond = int(case["bond_amount"])
