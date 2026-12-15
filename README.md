@@ -12,13 +12,15 @@ lines, pinned py-genlayer dependency first.
 
 ## Deployment proof, Studio Next 61997
 
-- Contract: `0x2DEd43B57450ff6b9B0F640CC7F5DC6D0bEBBd9F`
-- Explorer: https://explorer-studio-next.genlayer.com/address/0x2DEd43B57450ff6b9B0F640CC7F5DC6D0bEBBd9F
-- Studio import: https://studio.genlayer.com/?import-contract=0x2DEd43B57450ff6b9B0F640CC7F5DC6D0bEBBd9F
-- Deploy tx: `0x3094c6819845e0a918e3d95fabb0413dd789f8f87f585739b9cdaf64f281806d`
-- Sample case `sample-delivery-001`, labelled sample data, seeded on
-  chain through the full lifecycle to PAID_OUT, read it back with
-  `get_case`, `get_balance`, `solvency`
+- Contract: `0x151536b9A88c0c811B293eAfCE96c54cd0130223`
+- Explorer: https://explorer-studio-next.genlayer.com/address/0x151536b9A88c0c811B293eAfCE96c54cd0130223
+- Studio import: https://studio.genlayer.com/?import-contract=0x151536b9A88c0c811B293eAfCE96c54cd0130223
+- Deploy tx: `0x020276a0a3bc19e8c2451bc58d3b5cc064c81ee7d94321bd575af3d4a02bf86a`
+- Sample case `sample-appeal-window-001`, labelled sample data, seeded
+  on chain: provisional RELEASE_TO_OPENER, provisional_at 1797373618,
+  appeal_deadline 1797632818, early finalise rejected, waive recorded,
+  payout 300 to PAID_OUT, solvency issued 1000 locked 0. Read it back
+  with `get_case`, `get_balance`, `solvency`
 
 ## Contract interface
 
@@ -32,8 +34,9 @@ Credits are internal testnet units, no real GEN moves.
 | `fund_escrow(case_id)` | write | Funder locks the escrow amount, double funding rejected |
 | `submit_evidence(case_id, source, quote)` | write | Records source plus exact quote, duplicate evidence rejected |
 | `judge_case(case_id)` | write | Validators judge quotes against criteria under prompt_non_comparative equivalence, provisional verdict must cite the decisive quote exactly |
-| `appeal_case(case_id, source, quote)` | write | Exactly one appeal with new evidence, produces the final verdict |
-| `finalise_case(case_id)` | write | Pays escrow to the winner, bond returns on release or is slashed to the funder on refund |
+| `appeal_case(case_id, source, quote)` | write | Exactly one appeal with new evidence inside the 3 day appeal window, produces the final verdict |
+| `waive_appeal(case_id)` | write | A party waives appeal on chain, only opener or funder |
+| `finalise_case(case_id)` | write | Provisional case only after appeal window expires or both parties waive, otherwise APPEAL_WINDOW_OPEN_FINALISE_REJECTED. Pays escrow, bond returns or is slashed |
 | `get_case(case_id)` | view | Full case state, evidence, verdicts, status |
 | `get_balance(who)` | view | Credit balance for an address |
 | `solvency()` | view | Total issued versus total locked, invariant locked <= issued |
@@ -51,12 +54,14 @@ evidence does.
 
 ## Sample case, sample data
 
-`sample-delivery-001` on chain: claim test credits, open case with 100
-bond, fund 300 escrow, submit conflicting evidence including a prompt
-injection attempt and stale November proof, provisional judgment
-REFUND_TO_FUNDER, appeal with fresh buyer confirmation dated 15 Dec,
-final verdict RELEASE_TO_OPENER, payout 300, solvency issued 1000,
-locked 0, solvent true. Every seeded record is labelled sample.
+`sample-appeal-window-001` on chain: claim test credits, open case with
+100 bond, fund 300 escrow, submit conflicting evidence including a
+prompt injection attempt and stale November proof, provisional judgment
+RELEASE_TO_OPENER citing the tracking quote, provisional_at 1797373618,
+appeal_deadline 1797632818, early finalise rejected with state still
+PROVISIONAL, waive_appeal recorded, finalise payout 300 to PAID_OUT,
+solvency issued 1000, locked 0, solvent true. The sample uses one
+wallet as opener and funder. Every seeded record is labelled sample.
 
 ## Threat model
 
@@ -76,11 +81,12 @@ locked 0, solvent true. Every seeded record is labelled sample.
 Testnet only, credits have no real value. Evidence is quoted text
 submitted by parties, validators do not fetch live pages in this version,
 so a forged quote is a social trust problem, not solved here. The appeal
-window is one round by state, not a wall clock deadline.
+window is a defined 3 day deadline from the provisional verdict, enforced on chain.
 
 ## Tests
 
-`tests/test_logic.py` mirrors the ledger rules offline: 8 tests covering
+`tests/test_logic.py` mirrors the ledger rules offline: 12 tests covering
 duplicate claim, duplicate case, double funding, duplicate evidence,
-appeal once, payout release, refund slash, solvency invariant.
+early finalise rejected, one waive not enough, both waive payout,
+window expiry payout, appeal inside window, refund slash, solvency.
 Run: `python3 -m pytest tests -q` or `python3 tests/test_logic.py`.
